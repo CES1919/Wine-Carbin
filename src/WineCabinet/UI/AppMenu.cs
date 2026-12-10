@@ -1,22 +1,31 @@
 using System.Drawing.Drawing2D;
+using System.Runtime.CompilerServices;
 
 namespace WineCabinet;
 
 internal static class AppMenu
 {
+    private static readonly ConditionalWeakTable<ContextMenuStrip, ThemeHolder> Holders = new();
+
     public static ContextMenuStrip Create()
     {
+        var palette = AppTheme.Current;
+        var holder = new ThemeHolder(palette);
         var font = new Font("Segoe UI Variable Text", 9.25f, FontStyle.Regular);
+        var renderer = new MenuRenderer(holder);
         var menu = new ContextMenuStrip
         {
-            BackColor = Color.FromArgb(250, 250, 252),
-            ForeColor = Color.FromArgb(29, 29, 31),
+            BackColor = palette.MenuBackground,
+            ForeColor = palette.MenuText,
             Font = font,
             ShowImageMargin = false,
             Padding = new Padding(6),
-            Renderer = new MenuRenderer()
+            Renderer = renderer
         };
-        menu.Opened += (_, _) => ApplyRoundedRegion(menu);
+        Holders.Add(menu, holder);
+
+        menu.Opening += (_, _) => ApplyTheme(menu, AppTheme.Current);
+        menu.Opened += (_, _) => ApplySurfaceChrome(menu, holder.Palette);
         menu.Disposed += (_, _) =>
         {
             var region = menu.Region;
@@ -30,11 +39,12 @@ internal static class AppMenu
             e.Item.Padding = new Padding(12, 6, 16, 6);
             if (e.Item is ToolStripMenuItem item)
             {
-                item.DropDown.BackColor = menu.BackColor;
+                item.DropDown.BackColor = holder.Palette.MenuBackground;
+                item.DropDown.ForeColor = holder.Palette.MenuText;
                 item.DropDown.Font = menu.Font;
                 item.DropDown.Padding = menu.Padding;
                 item.DropDown.Renderer = menu.Renderer;
-                item.DropDown.Opened += (_, _) => ApplyRoundedRegion(item.DropDown);
+                item.DropDown.Opened += (_, _) => ApplySurfaceChrome(item.DropDown, holder.Palette);
                 item.DropDown.Disposed += (_, _) =>
                 {
                     var region = item.DropDown.Region;
@@ -44,6 +54,41 @@ internal static class AppMenu
             }
         };
         return menu;
+    }
+
+    internal static void ApplyTheme(ContextMenuStrip menu, ThemePalette palette)
+    {
+        if (Holders.TryGetValue(menu, out var holder))
+            holder.Palette = palette;
+
+        menu.BackColor = palette.MenuBackground;
+        menu.ForeColor = palette.MenuText;
+        foreach (ToolStripItem entry in menu.Items)
+        {
+            if (entry is ToolStripMenuItem subItem && subItem.HasDropDownItems)
+            {
+                subItem.DropDown.BackColor = palette.MenuBackground;
+                subItem.DropDown.ForeColor = palette.MenuText;
+            }
+        }
+    }
+
+    private static void ApplySurfaceChrome(ToolStrip strip, ThemePalette palette)
+    {
+        if (strip.IsHandleCreated)
+        {
+            DwmHelper.ApplyDarkMode(strip.Handle, palette.IsDark);
+            DwmHelper.ApplyBorderColor(strip.Handle, palette.MenuBorder);
+            if (DwmHelper.ApplyRoundedCorners(strip.Handle, small: true))
+            {
+                var previous = strip.Region;
+                strip.Region = null;
+                previous?.Dispose();
+                return;
+            }
+        }
+
+        ApplyRoundedRegion(strip);
     }
 
     private static void ApplyRoundedRegion(ToolStrip strip)
@@ -72,36 +117,51 @@ internal static class AppMenu
         return path;
     }
 
+    private sealed class ThemeHolder(ThemePalette palette)
+    {
+        public ThemePalette Palette = palette;
+    }
+
     private sealed class MenuRenderer : ToolStripProfessionalRenderer
     {
-        public MenuRenderer() : base(new MenuColors()) => RoundedEdges = true;
+        private readonly ThemeHolder _holder;
+
+        public MenuRenderer(ThemeHolder holder) : base(new MenuColors(holder))
+        {
+            _holder = holder;
+            RoundedEdges = true;
+        }
 
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
         {
-            if (!e.Item.Selected || e.Item.Width <= 8 || e.Item.Height <= 6) return;
+            if (!e.Item.Selected || !e.Item.Enabled || e.Item.Width <= 8 || e.Item.Height <= 6) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using var path = RoundedRectangle(new Rectangle(3, 2, e.Item.Width - 6, e.Item.Height - 4), 7);
-            using var brush = new SolidBrush(Color.FromArgb(0, 122, 255));
+            using var brush = new SolidBrush(_holder.Palette.MenuHoverBackground);
             e.Graphics.FillPath(brush, path);
         }
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = e.Item.Selected ? Color.White : Color.FromArgb(29, 29, 31);
+            var palette = _holder.Palette;
+            if (!e.Item.Enabled)
+                e.TextColor = palette.TextSecondary;
+            else
+                e.TextColor = e.Item.Selected ? palette.MenuHoverText : palette.MenuText;
             base.OnRenderItemText(e);
         }
 
         protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
         {
-            using var pen = new Pen(Color.FromArgb(220, 220, 224));
+            using var pen = new Pen(_holder.Palette.MenuSeparator);
             e.Graphics.DrawLine(pen, 10, e.Item.Height / 2, e.Item.Width - 10, e.Item.Height / 2);
         }
     }
 
-    private sealed class MenuColors : ProfessionalColorTable
+    private sealed class MenuColors(ThemeHolder holder) : ProfessionalColorTable
     {
-        public override Color ToolStripDropDownBackground => Color.FromArgb(250, 250, 252);
-        public override Color MenuBorder => Color.FromArgb(210, 210, 215);
+        public override Color ToolStripDropDownBackground => holder.Palette.MenuBackground;
+        public override Color MenuBorder => holder.Palette.MenuBorder;
         public override Color ImageMarginGradientBegin => ToolStripDropDownBackground;
         public override Color ImageMarginGradientMiddle => ToolStripDropDownBackground;
         public override Color ImageMarginGradientEnd => ToolStripDropDownBackground;

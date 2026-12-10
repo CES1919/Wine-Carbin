@@ -412,6 +412,128 @@ internal static class Program
             var (batchAdded, batchWarning) = batchLibrary.AddFiles(new[] { batchValidFile, batchUnsupportedFile, @"C:\" });
             Require(batchAdded == 1 && batchWarning is not null && File.Exists(Path.Combine(batchRoot, "library.json")),
                 "batch AddFiles must persist valid items and skip unsupported or root paths cleanly");
+
+            // DPI scaling & single-canvas FlyoutLayout geometry regression.
+            Require(DpiScale.Scale(96, 96) == 96 && DpiScale.Scale(96, 120) == 120 &&
+                    DpiScale.Scale(96, 144) == 144 && DpiScale.Scale(96, 192) == 192 &&
+                    DpiScale.Scale(0, 192) == 0,
+                "DpiScale must scale logical pixels accurately across common Windows DPI levels");
+
+            Require(FlyoutLayout.ExpandedSize(3, 96) == new Size(354, 354) &&
+                    FlyoutLayout.ExpandedSize(4, 96) == new Size(464, 464) &&
+                    FlyoutLayout.ExpandedSize(3, 192) == new Size(708, 708),
+                "FlyoutLayout.ExpandedSize must preserve logical dimensions and scale with DPI");
+            Require(FlyoutLayout.AnchorOffset(96) == 177 && FlyoutLayout.AnchorOffset(192) == 354,
+                "FlyoutLayout.AnchorOffset must scale proportionally with DPI");
+
+            foreach (var dim in new[] { 3, 4 })
+            {
+                foreach (var dpi in new[] { 96, 144 })
+                {
+                    var expanded = FlyoutLayout.ExpandedSize(dim, dpi);
+                    var client = new Rectangle(Point.Empty, expanded);
+                    var badge = FlyoutLayout.PageBadgeBounds(client, dpi);
+                    Require(client.Contains(badge),
+                        $"page badge at {dim}x{dim} ({dpi} DPI) must stay inside client rectangle");
+                    var rects = Enumerable.Range(0, dim * dim)
+                        .Select(slot => FlyoutLayout.SlotBounds(client, dim, slot, dpi))
+                        .ToArray();
+                    for (var i = 0; i < rects.Length; i++)
+                    {
+                        Require(rects[i].Width > 0 && rects[i].Height > 0 && client.Contains(rects[i]),
+                            $"slot {i} at {dim}x{dim} ({dpi} DPI) must have non-empty bounds inside client rectangle");
+                        Require(!rects[i].IntersectsWith(badge),
+                            $"page badge at {dim}x{dim} ({dpi} DPI) must never overlap slot {i}");
+                        var center = new Point(rects[i].Left + rects[i].Width / 2, rects[i].Top + rects[i].Height / 2);
+                        Require(FlyoutLayout.HitTestSlot(client, dim, center, dpi) == i,
+                            $"hit-test at center of slot {i} must resolve back to slot {i}");
+                        for (var j = i + 1; j < rects.Length; j++)
+                            Require(!rects[i].IntersectsWith(rects[j]),
+                                $"slots {i} and {j} must not overlap");
+                    }
+                    Require(FlyoutLayout.HitTestSlot(client, dim, Point.Empty, dpi) == -1,
+                        "hit-test in outer padding must return -1");
+                }
+            }
+
+            // Light / Dark theme palette regression.
+            var lightTheme = AppTheme.ForDarkMode(false);
+            var darkTheme = AppTheme.ForDarkMode(true);
+            Require(!lightTheme.IsDark && darkTheme.IsDark &&
+                    lightTheme.PanelBackground.GetBrightness() > darkTheme.PanelBackground.GetBrightness() &&
+                    lightTheme.TextPrimary.GetBrightness() < darkTheme.TextPrimary.GetBrightness(),
+                "AppTheme must provide distinct high-contrast Light and Dark palettes");
+
+            // High-DPI ShellIconProvider & ShellIconCache regression.
+            using (var iconCache = new ShellIconCache())
+            {
+                var fileIconItem = new ShortcutItem { Name = "batch-valid", Path = batchValidFile };
+                var cachedFirst = iconCache.GetOrLoad(fileIconItem, 64);
+                var cachedSecond = iconCache.GetOrLoad(fileIconItem, 64);
+                Require(cachedFirst.Width > 0 && cachedFirst.Height > 0 && ReferenceEquals(cachedFirst, cachedSecond),
+                    "ShellIconCache must return a valid bitmap and reuse the cached instance on repeat lookups");
+
+                var shellIconItem = new ShortcutItem { Name = "This PC", Path = ShellDropHelper.ThisPc, IsShellItem = true };
+                var shellBitmap = iconCache.GetOrLoad(shellIconItem, 64);
+                Require(shellBitmap.Width > 0 && shellBitmap.Height > 0,
+                    "ShellIconProvider must load a valid bitmap for Shell namespace items");
+
+                iconCache.Prune(Array.Empty<ShortcutItem>());
+                var reloaded = iconCache.GetOrLoad(fileIconItem, 64);
+                Require(!ReferenceEquals(cachedFirst, reloaded),
+                    "pruning stale items from ShellIconCache must evict and dispose old entries");
+            }
+
+            // Async STA icon prefetch regression: TryGetCached returns null before load, then resolves after Prefetch.
+            using (var asyncCache = new ShellIconCache())
+            {
+                var asyncItem = new ShortcutItem { Name = "async-file", Path = batchValidFile };
+                Require(asyncCache.TryGetCached(asyncItem, 48) is null,
+                    "TryGetCached must return null without blocking before an icon is loaded");
+
+                using var readySignal = new ManualResetEventSlim(false);
+                asyncCache.Prefetch(new[] { asyncItem }, 48, () => readySignal.Set());
+                Require(readySignal.Wait(TimeSpan.FromSeconds(5)),
+                    "background STA icon loader must signal completion after Prefetch");
+                Require(asyncCache.DrainCompleted(),
+                    "DrainCompleted must ingest the background-loaded icon");
+                var prefetched = asyncCache.TryGetCached(asyncItem, 48);
+                Require(prefetched is not null && prefetched.Width > 0 && prefetched.Height > 0,
+                    "TryGetCached must return the prewarmed icon after background load completes");
+            }
+
+            // Radial fan-out / fan-in animation geometry regression.
+            Require(FlyoutAnimation.SlotStaggerDelay(3, 1) == 0.0 &&
+                    FlyoutAnimation.SlotStaggerDelay(3, 0) > 0.0 &&
+                    FlyoutAnimation.SlotStaggerDelay(4, 15) > FlyoutAnimation.SlotStaggerDelay(4, 0),
+                "FlyoutAnimation.SlotStaggerDelay must stagger orthogonal, diagonal, and outer 4x4 rings cleanly");
+
+            var animPanelRect = new Rectangle(new Point(12, 12), FlyoutLayout.ExpandedSize(4, 96));
+            var animCenterRect = FlyoutLayout.SlotBounds(animPanelRect, 4, GridLayoutRules.CenterSlot(4), 96);
+            var animOuterRect = FlyoutLayout.SlotBounds(animPanelRect, 4, 15, 96);
+            foreach (var isExpanding in new[] { true, false })
+            {
+                var atZero = FlyoutAnimation.EvaluateSlot(4, 15, animCenterRect, animOuterRect, 0.0, isExpanding);
+                Require(atZero.Position == new PointF(animCenterRect.X, animCenterRect.Y) && atZero.Alpha == 0f,
+                    $"EvaluateSlot at progress 0 (expanding={isExpanding}) must place card behind center with zero alpha");
+
+                var atOne = FlyoutAnimation.EvaluateSlot(4, 15, animCenterRect, animOuterRect, 1.0, isExpanding);
+                Require(atOne.Position == new PointF(animOuterRect.X, animOuterRect.Y) && atOne.Alpha == 1f,
+                    $"EvaluateSlot at progress 1 (expanding={isExpanding}) must seat card at target with full alpha");
+
+                var atMid = FlyoutAnimation.EvaluateSlot(4, 15, animCenterRect, animOuterRect, 0.5, isExpanding);
+                Require(atMid.Position.X > animCenterRect.X && atMid.Position.X < animOuterRect.X &&
+                        atMid.Position.Y > animCenterRect.Y && atMid.Position.Y < animOuterRect.Y &&
+                        atMid.Alpha > 0f && atMid.Alpha <= 1f,
+                    $"EvaluateSlot at progress 0.5 (expanding={isExpanding}) must interpolate radially outward/inward");
+            }
+
+            var backdropStart = FlyoutAnimation.EvaluateBackdrop(animCenterRect, animPanelRect, 0.0, true);
+            var backdropEnd = FlyoutAnimation.EvaluateBackdrop(animCenterRect, animPanelRect, 1.0, true);
+            Require(backdropStart.Alpha == 0f &&
+                    backdropEnd.Alpha == 1f &&
+                    backdropEnd.BackdropRect == new RectangleF(animPanelRect.X, animPanelRect.Y, animPanelRect.Width, animPanelRect.Height),
+                "EvaluateBackdrop must expand smoothly from center to full panel bounds");
             return true;
         }
         catch (Exception ex)

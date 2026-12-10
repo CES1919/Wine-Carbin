@@ -1,11 +1,15 @@
 using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
+using System.Drawing.Imaging;
 
 namespace WineCabinet;
 
 internal sealed class LauncherForm : Form
 {
-    private const int IconSize = 96;
+    private const int LogicalIconSize = 96;
+    private const int WmSettingChange = 0x001A;
+    private const int WsExLayered = 0x00080000;
+    private const int WsExToolWindow = 0x00000080;
+
     private readonly ShortcutLibrary _library;
     private readonly FlyoutForm _flyout;
     private readonly EmbeddedImage? _launcherArtwork;
@@ -16,12 +20,17 @@ internal sealed class LauncherForm : Form
     private readonly NotifyIcon? _trayIcon;
     private readonly Icon? _trayIconImage;
     private LibraryFileWatcher? _fileWatcher;
+    private ThemePalette _theme;
     private bool _hasExplicitPlacement;
     private Point _initialLocation;
+    private bool _hovered;
+    private bool _pressed;
     private bool _dragging;
     private bool _dragMoved;
     private Point _pointerDownAt;
     private Point _dragOffset;
+
+    private int ScaledIconSize => DpiScale.Scale(LogicalIconSize, DeviceDpi);
 
     public LauncherForm(ShortcutLibrary library) : this(library, LauncherPlacement.Load())
     {
@@ -32,8 +41,11 @@ internal sealed class LauncherForm : Form
         _library = library;
         _placement = placement;
         _hasExplicitPlacement = placement.Location.HasValue;
+        _theme = AppTheme.Current;
         _appMenu = AppMenu.Create();
+        AppMenu.ApplyTheme(_appMenu, _theme);
         _flyout = new FlyoutForm(library, this);
+
         Text = "Wine Cabinet";
         FormBorderStyle = FormBorderStyle.None;
         AutoScaleMode = AutoScaleMode.None;
@@ -41,11 +53,12 @@ internal sealed class LauncherForm : Form
         TopMost = false;
         AllowDrop = true;
         DoubleBuffered = true;
-        ClientSize = new Size(IconSize, IconSize);
-        MinimumSize = new Size(IconSize, IconSize);
-        MaximumSize = new Size(IconSize, IconSize);
-        Size = new Size(IconSize, IconSize);
-        BackColor = Color.FromArgb(250, 250, 252);
+        var initialSize = ScaledIconSize;
+        ClientSize = new Size(initialSize, initialSize);
+        MinimumSize = new Size(initialSize, initialSize);
+        MaximumSize = new Size(initialSize, initialSize);
+        Size = new Size(initialSize, initialSize);
+        BackColor = _theme.LauncherSurface;
         StartPosition = FormStartPosition.Manual;
 
         _launcherArtwork = EmbeddedImage.LoadLauncher();
@@ -55,27 +68,57 @@ internal sealed class LauncherForm : Form
             _animationHandler = (_, _) =>
             {
                 if (!IsDisposed && IsHandleCreated)
-                    try { BeginInvoke(Invalidate); } catch (InvalidOperationException) { }
+                    try { BeginInvoke(RenderLayered); } catch (InvalidOperationException) { }
             };
             ImageAnimator.Animate(_launcherImage, _animationHandler);
         }
 
+        HandleCreated += (_, _) => RenderLayered();
         Load += (_, _) =>
         {
+            ApplyScaledSize();
             var workingAreas = Screen.AllScreens.Select(screen => screen.WorkingArea).ToArray();
-            var rightExtent = _flyout.CurrentExpandedSize.Width - FlyoutForm.AnchorOffset;
+            var rightExtent = _flyout.CurrentExpandedSize.Width - _flyout.CurrentAnchorOffset;
             Location = _placement.Location is { } saved &&
                        LauncherPlacementRules.TryRestore(saved, Size, workingAreas, out var restored)
                 ? restored
                 : LauncherPlacementRules.DefaultLocation(Size, rightExtent, Screen.PrimaryScreen!.WorkingArea);
             _initialLocation = Location;
-            UpdateRegion();
+            RenderLayered();
         };
-        Shown += (_, _) => _fileWatcher ??= new LibraryFileWatcher(_library, this);
-        SizeChanged += (_, _) => UpdateRegion();
-        Paint += PaintLauncher;
+        Shown += (_, _) =>
+        {
+            _fileWatcher ??= new LibraryFileWatcher(_library, this);
+            RenderLayered();
+            _flyout.PrewarmIcons();
+        };
+        SizeChanged += (_, _) => RenderLayered();
+        DpiChanged += (_, _) =>
+        {
+            ApplyScaledSize();
+            var area = Screen.FromHandle(Handle).WorkingArea;
+            Location = new Point(
+                Math.Clamp(Location.X, area.Left, Math.Max(area.Left, area.Right - Width)),
+                Math.Clamp(Location.Y, area.Top, Math.Max(area.Top, area.Bottom - Height)));
+            RenderLayered();
+            _flyout.RefreshDpi();
+            _flyout.Reposition(new Point(Left + Width / 2, Top + Height / 2));
+        };
+        MouseEnter += (_, _) =>
+        {
+            if (!_hovered)
+            {
+                _hovered = true;
+                RenderLayered();
+            }
+        };
         MouseLeave += (_, _) =>
         {
+            if (_hovered)
+            {
+                _hovered = false;
+                RenderLayered();
+            }
             if (!_dragging && _flyout.Visible) ScheduleFlyoutHide();
         };
         MouseDown += OnMouseDown;
@@ -96,9 +139,6 @@ internal sealed class LauncherForm : Form
             _flyout.Close();
             if (!_flyout.IsDisposed) _flyout.Dispose();
             _appMenu.Dispose();
-            var region = Region;
-            Region = null;
-            region?.Dispose();
             if (_launcherImage is not null)
             {
                 if (_animationHandler is not null) ImageAnimator.StopAnimate(_launcherImage, _animationHandler);
@@ -116,6 +156,43 @@ internal sealed class LauncherForm : Form
 
         // The tray icon is optional: a notification-area failure must not stop the launcher.
         _trayIcon = TryCreateTrayIcon(_launcherImage, _appMenu, out _trayIconImage);
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= WsExLayered | WsExToolWindow;
+            return cp;
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == WmSettingChange)
+        {
+            var next = AppTheme.Current;
+            if (next.IsDark != _theme.IsDark)
+            {
+                _theme = next;
+                BackColor = _theme.LauncherSurface;
+                AppMenu.ApplyTheme(_appMenu, _theme);
+                RenderLayered();
+                _flyout.RefreshTheme();
+            }
+        }
+    }
+
+    private void ApplyScaledSize()
+    {
+        var scaled = ScaledIconSize;
+        var target = new Size(scaled, scaled);
+        if (Size == target && MinimumSize == target && MaximumSize == target) return;
+        MinimumSize = target;
+        MaximumSize = target;
+        Size = target;
     }
 
     private NotifyIcon? TryCreateTrayIcon(Image? artwork, ContextMenuStrip menu, out Icon? icon)
@@ -155,8 +232,9 @@ internal sealed class LauncherForm : Form
     {
         if ((specified & BoundsSpecified.Size) != 0)
         {
-            width = IconSize;
-            height = IconSize;
+            var scaled = ScaledIconSize;
+            width = scaled;
+            height = scaled;
         }
         base.SetBoundsCore(x, y, width, height, specified);
     }
@@ -200,9 +278,11 @@ internal sealed class LauncherForm : Form
         var moved = _dragMoved || Location != _initialLocation;
         _dragging = false;
         _dragMoved = false;
+        _pressed = false;
         if (Capture) Capture = false;
         if (moved) _hasExplicitPlacement = true;
         PersistPlacement();
+        RenderLayered();
     }
 
     private void PersistPlacement()
@@ -218,9 +298,11 @@ internal sealed class LauncherForm : Form
         if (e.Button != MouseButtons.Left) return;
         _dragging = true;
         _dragMoved = false;
+        _pressed = true;
         _pointerDownAt = Cursor.Position;
         _dragOffset = e.Location;
         Capture = true;
+        RenderLayered();
     }
 
     private void OnMouseUp(object? sender, MouseEventArgs e)
@@ -241,6 +323,8 @@ internal sealed class LauncherForm : Form
                 Math.Abs(Cursor.Position.Y - _pointerDownAt.Y) < dragSize.Height)
                 return;
             _dragMoved = true;
+            _pressed = false;
+            RenderLayered();
         }
         MoveExternal(Cursor.Position);
     }
@@ -280,44 +364,93 @@ internal sealed class LauncherForm : Form
         }
     }
 
-    private void PaintLauncher(object? sender, PaintEventArgs e)
+    private void RenderLayered()
     {
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        if (_launcherImage is not null) ImageAnimator.UpdateFrames(_launcherImage);
-        using var clip = RoundedRectangle(new Rectangle(2, 2, Width - 4, Height - 4), 11);
-        var state = e.Graphics.Save();
-        e.Graphics.SetClip(clip);
-        if (_launcherImage is not null)
-            ArtworkRenderer.DrawContained(e.Graphics, _launcherImage, new Rectangle(2, 2, Width - 4, Height - 4));
-        else
-            e.Graphics.Clear(Color.FromArgb(255, 229, 224));
-        e.Graphics.Restore(state);
-        using var border = new Pen(Color.FromArgb(110, 255, 255, 255), 1.2f);
-        e.Graphics.DrawPath(border, clip);
+        if (!IsHandleCreated || IsDisposed || Width <= 0 || Height <= 0) return;
+
+        using var surface = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(surface))
+        {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingQuality = CompositingQuality.HighQuality;
+
+            var scale = DeviceDpi > 0 ? DeviceDpi / 96f : 1f;
+            var shadowPad = 5f * scale;
+            var pressOffset = _pressed && !_dragMoved ? 1.5f * scale : 0f;
+            var cardRect = new RectangleF(
+                shadowPad + pressOffset,
+                shadowPad - 1f * scale + pressOffset,
+                Math.Max(8f, Width - shadowPad * 2f - pressOffset * 2f),
+                Math.Max(8f, Height - shadowPad * 2f - pressOffset * 2f));
+            var outerRadius = 15f * scale;
+
+            // Multi-pass soft drop shadow under the floating card.
+            for (var layer = 4; layer >= 1; layer--)
+            {
+                var expand = layer * 1.1f * scale;
+                var shadowRect = new RectangleF(
+                    cardRect.X - expand * 0.45f,
+                    cardRect.Y + layer * 0.9f * scale,
+                    cardRect.Width + expand * 0.9f,
+                    cardRect.Height + expand * 0.9f);
+                var shadowAlpha = _theme.IsDark ? 18 + (5 - layer) * 6 : 7 + (5 - layer) * 5;
+                using var shadowPath = RoundedRectangle(shadowRect, outerRadius + expand * 0.4f);
+                using var shadowBrush = new SolidBrush(Color.FromArgb(shadowAlpha, 0, 0, 0));
+                g.FillPath(shadowBrush, shadowPath);
+            }
+
+            using var cardPath = RoundedRectangle(cardRect, outerRadius);
+            using (var surfaceBrush = new SolidBrush(_theme.LauncherSurface))
+                g.FillPath(surfaceBrush, cardPath);
+
+            var inset = 3f * scale;
+            var innerRect = RectangleF.Inflate(cardRect, -inset, -inset);
+            var innerRadius = Math.Max(4f, outerRadius - inset);
+            if (innerRect.Width > 2f && innerRect.Height > 2f)
+            {
+                if (_launcherImage is not null) ImageAnimator.UpdateFrames(_launcherImage);
+                using var clipPath = RoundedRectangle(innerRect, innerRadius);
+                var state = g.Save();
+                g.SetClip(clipPath);
+                if (_launcherImage is not null)
+                {
+                    ArtworkRenderer.DrawContained(g, _launcherImage, Rectangle.Round(innerRect));
+                }
+                else
+                {
+                    using var fallbackBrush = new SolidBrush(_theme.LauncherFallbackFill);
+                    g.FillRectangle(fallbackBrush, innerRect);
+                }
+                g.Restore(state);
+
+                using var innerPen = new Pen(_theme.LauncherInnerHighlight, Math.Max(1f, scale));
+                g.DrawPath(innerPen, clipPath);
+            }
+
+            var borderColor = _hovered ? _theme.LauncherHoverRing : _theme.LauncherBorder;
+            using var borderPen = new Pen(borderColor, Math.Max(1f, (_hovered ? 1.4f : 1f) * scale));
+            g.DrawPath(borderPen, cardPath);
+        }
+
+        DwmHelper.UpdateLayeredBitmap(Handle, surface);
     }
 
-    private void UpdateRegion()
-    {
-        if (Width < 2 || Height < 2) return;
-        using var path = RoundedRectangle(ClientRectangle, 13);
-        var previous = Region;
-        Region = new Region(path);
-        previous?.Dispose();
-    }
-
-    private static GraphicsPath RoundedRectangle(Rectangle rect, int radius)
+    private static GraphicsPath RoundedRectangle(RectangleF rect, float radius)
     {
         var path = new GraphicsPath();
-        var d = Math.Min(radius * 2, Math.Min(rect.Width, rect.Height));
-        if (d < 1)
+        var d = Math.Min(radius * 2f, Math.Min(rect.Width, rect.Height));
+        if (d < 1f)
         {
             path.AddRectangle(rect);
             return path;
         }
-        path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
-        path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
-        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-        path.AddArc(rect.Left, rect.Bottom - d, d, d, 90, 90);
+        path.AddArc(rect.Left, rect.Top, d, d, 180f, 90f);
+        path.AddArc(rect.Right - d, rect.Top, d, d, 270f, 90f);
+        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0f, 90f);
+        path.AddArc(rect.Left, rect.Bottom - d, d, d, 90f, 90f);
         path.CloseFigure();
         return path;
     }
